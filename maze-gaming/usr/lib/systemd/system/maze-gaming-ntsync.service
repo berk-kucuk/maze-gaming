@@ -1,0 +1,18 @@
+# Maze Linux — gaming defaults (maze-gaming).
+# Load ntsync: Wine/Proton 10+ use /dev/ntsync, when it exists, for Windows
+# sync objects instead of emulating them in userspace (esync/fsync) — less CPU
+# overhead and fewer stutters in heavily threaded games.
+#
+# A unit rather than modules-load.d on purpose: a kernel without the module
+# (custom builds) would make systemd-modules-load.service fail on every boot.
+# Here a missing module is simply skipped (the "-" prefix).
+[Unit]
+Description=Maze Linux: load the ntsync module for Wine/Proton
+ConditionPathExists=!/dev/ntsync
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/bin/modprobe -q ntsync
+
+[Install]
+WantedBy=multi-user.target

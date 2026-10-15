@@ -1,0 +1,40 @@
+# maze-gaming.install — make the defaults live without a reboot where possible.
+
+_load_ntsync() {
+    [ -d /run/systemd/system ] || return 0
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl start maze-gaming-ntsync.service >/dev/null 2>&1 || true
+}
+
+# The steam-tune user unit is enabled for everyone through the packaged
+# default.target.wants symlink; it first runs at the next login. Already
+# logged-in users get it now too, so the next Steam launch is fast.
+_tune_logged_in_users() {
+    [ -d /run/systemd/system ] || return 0
+    for _rt in /run/user/[0-9]*; do
+        [ -S "$_rt/bus" ] || continue
+        _uid=${_rt##*/}
+        [ "$_uid" -ge 1000 ] 2>/dev/null || continue
+        _user=$(id -nu "$_uid" 2>/dev/null) || continue
+        runuser -u "$_user" -- env XDG_RUNTIME_DIR="$_rt" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$_rt/bus" \
+            systemctl --user daemon-reload >/dev/null 2>&1 || true
+        runuser -u "$_user" -- env XDG_RUNTIME_DIR="$_rt" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$_rt/bus" \
+            systemctl --user start maze-gaming-steam-tune.service >/dev/null 2>&1 || true
+    done
+}
+
+post_install() {
+    _load_ntsync
+    _tune_logged_in_users
+    echo ">> maze-gaming: Steam now compiles shaders on all CPU threads (restart Steam if it is running)."
+    echo ">> maze-gaming: larger shader caches apply from your next login."
+    echo ">> maze-gaming: per game, set Steam launch options to:  gamemoderun %command%"
+    echo ">> maze-gaming: check with:  maze-gaming status"
+}
+
+post_upgrade() {
+    _load_ntsync
+    _tune_logged_in_users
+}

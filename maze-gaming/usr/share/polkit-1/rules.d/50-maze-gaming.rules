@@ -1,0 +1,22 @@
+/*
+ * Maze Linux — gaming defaults (maze-gaming).
+ *
+ * GameMode's own rule only lets members of the `gamemode` group change the CPU
+ * governor / split-lock setting without a password, and scx_loader asks for an
+ * admin password for every scheduler switch. Nobody on a desktop is in
+ * `gamemode`, so launching a game would pop a password prompt (or silently do
+ * nothing). Grant the same actions to the administrator (wheel) — but only
+ * from an ACTIVE LOCAL session: never over SSH, never from a locked/background
+ * session. Everything here is undone when the game exits and needs no
+ * persistent privilege.
+ */
+polkit.addRule(function (action, subject) {
+    if ((action.id == "com.feralinteractive.GameMode.governor-helper" ||
+         action.id == "com.feralinteractive.GameMode.cpu-helper" ||
+         action.id == "com.feralinteractive.GameMode.procsys-helper" ||
+         action.id == "org.scx.loader.manage-schedulers") &&
+        subject.local && subject.active && subject.isInGroup("wheel"))
+    {
+        return polkit.Result.YES;
+    }
+});

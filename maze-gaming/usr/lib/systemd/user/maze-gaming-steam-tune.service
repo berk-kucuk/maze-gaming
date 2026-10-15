@@ -1,0 +1,9 @@
+[Unit]
+Description=Maze Linux: let Steam pre-compile shaders on all CPU threads
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/maze-gaming steam-tune
+
+[Install]
+WantedBy=default.target
