@@ -17,11 +17,14 @@
 #   * GameMode with Maze defaults (/etc/gamemode.ini): performance governor,
 #     and split-lock mitigation lifted ONLY while a game runs — it stays on
 #     system-wide otherwise.
-#   * A sched_ext gaming scheduler (scx_lavd by default) started by the GameMode
-#     hook for the duration of a game and stopped afterwards
-#     (/etc/maze-gaming.conf).
+#   * A sched_ext gaming scheduler (scx_lavd by default) for the duration of a
+#     game: the GameMode hook starts the root unit maze-gaming-scx@<user>, which
+#     takes the scheduler from /etc/maze-gaming.conf only and stops it when the
+#     last game (of any user) exits — if it is still the one it started.
 #   * A polkit rule so the above works without a password prompt — only for
-#     wheel users in an active local session.
+#     wheel users in an active local session, only GameMode's narrow helpers and
+#     the user's OWN maze-gaming-scx@ unit. scx_loader itself is NOT opened up
+#     (its polkit action also allows arbitrary scheduler arguments as root).
 #   * MangoHud.
 #
 # Deliberately NOT done:
@@ -32,7 +35,7 @@
 #   * No GPU overclock/power settings ([gpu] in gamemode.ini stays off).
 
 pkgname=maze-gaming
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=1
 pkgdesc="Maze Linux gaming defaults (fast Steam shader compile, shader caches, GameMode + sched_ext, ntsync, MangoHud)"
 arch=('any')
@@ -47,6 +50,8 @@ license=('GPL3')
 #     kernel may not provide. maze-gaming-ntsync.service does the same job.
 depends=(
   'bash'
+  'coreutils'
+  'util-linux'
   'systemd'
   'polkit'
   'gamemode'
@@ -69,11 +74,28 @@ backup=(
 source=()
 
 package() {
-  cp -a "${startdir}/maze-gaming/etc" "${pkgdir}/etc"
-  cp -a "${startdir}/maze-gaming/usr" "${pkgdir}/usr"
-  chmod 0755 "${pkgdir}/usr/bin/maze-gaming"
+  # --no-preserve=ownership: files belong to root, not to whoever built them.
+  cp -a --no-preserve=ownership "${startdir}/maze-gaming/etc" "${pkgdir}/etc"
+  cp -a --no-preserve=ownership "${startdir}/maze-gaming/usr" "${pkgdir}/usr"
+  chmod 0755 "${pkgdir}/usr/bin/maze-gaming" \
+             "${pkgdir}/usr/lib/maze-gaming/maze-gaming-scx"
+  chmod 0644 "${pkgdir}/usr/lib/maze-gaming/common.sh"
 }
 
 check() {
-  bash -n "${startdir}/maze-gaming/usr/bin/maze-gaming"
+  local f
+  for f in usr/bin/maze-gaming usr/lib/maze-gaming/maze-gaming-scx \
+           usr/lib/maze-gaming/common.sh; do
+    bash -n "${startdir}/maze-gaming/${f}"
+  done
+  if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck "${startdir}/maze-gaming/usr/bin/maze-gaming" \
+      "${startdir}/maze-gaming/usr/lib/maze-gaming/maze-gaming-scx" \
+      "${startdir}/maze-gaming/usr/lib/maze-gaming/common.sh"
+    shellcheck -s sh "${startdir}/maze-gaming.install"
+  fi
+  # A polkit rule with a syntax error is silently ignored by polkitd.
+  if command -v node >/dev/null 2>&1; then
+    node --check "${startdir}/maze-gaming/usr/share/polkit-1/rules.d/50-maze-gaming.rules"
+  fi
 }

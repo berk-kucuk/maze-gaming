@@ -11,14 +11,17 @@ Fossilize using only a few threads by default. On NVIDIA, where Valve
 distributes few pre-built shaders, that means hours on a big game.
 `maze-gaming` sets `unShaderBackgroundProcessingThreads` in Steam's
 `steam_dev.cfg` to all CPU threads at every login. A value you set yourself is
-never overwritten.
+never overwritten, and if you delete the line it is not added back (delete
+`~/.local/state/maze-gaming` to opt in again). Removing the package takes the
+line out again wherever it still holds the value `maze-gaming` wrote.
 
 The thread count is all CPU threads, capped at one per 2 GB of RAM (8 GB → 4,
 16 GB → 8, 32 GB → 16): every worker holds a shader compiler in memory, and a
 small laptop would otherwise start swapping.
 
 **Shaders recompiling on every launch (NVIDIA).** The NVIDIA shader cache limit
-is raised to 12 GB. Steam gives every game its own cache directory but leaves
+is raised to 12 GB — a real limit: the driver still evicts old entries once it
+is reached (`__GL_SHADER_DISK_CACHE_SKIP_CLEANUP` is deliberately not set). Steam gives every game its own cache directory but leaves
 the size at the driver default, so big games evicted their own shaders. The
 Mesa limit is raised too; Steam manages Mesa caches for its own games, so that
 part mainly helps Lutris/Heroic games.
@@ -35,13 +38,17 @@ not in `wheel` (no scheduler switch; GameMode still runs).
 
 | Path | Contents |
 | ---- | -------- |
-| `usr/bin/maze-gaming` | `status`, `steam-tune` and the GameMode hooks |
+| `usr/bin/maze-gaming` | `status`, `steam-tune`/`steam-untune` and the GameMode hooks |
+| `usr/lib/maze-gaming/maze-gaming-scx` | Root side of the scheduler switch (run only by the unit below) |
+| `usr/lib/maze-gaming/common.sh` | Config parser shared by both scripts |
+| `usr/lib/systemd/system/maze-gaming-scx@.service` | Holds the gaming scheduler while `<user>` has a game running |
+| `usr/lib/systemd/system/user@.service.d/50-maze-gaming.conf` | Ends a user's scheduler claim when their user manager stops |
 | `usr/lib/systemd/user/maze-gaming-steam-tune.service` | Runs `steam-tune` at login (enabled for all users) |
 | `usr/lib/environment.d/60-maze-gaming.conf` | Shader cache sizes for the whole session |
 | `usr/lib/systemd/system/maze-gaming-ntsync.service` | Loads `ntsync` (Wine/Proton 10+); skipped if the kernel lacks it |
 | `etc/gamemode.ini` | GameMode defaults + the sched_ext hook |
 | `etc/maze-gaming.conf` | Scheduler and shader-thread settings |
-| `usr/share/polkit-1/rules.d/50-maze-gaming.rules` | No password prompts for the above — wheel, active local session only |
+| `usr/share/polkit-1/rules.d/50-maze-gaming.rules` | No password prompts for GameMode's helpers and your own `maze-gaming-scx@` unit — wheel, active local session only |
 
 Pulled in: `gamemode`, `mangohud`, `scx-scheds`, `scx-tools`. The `lib32-`
 variants and `gamescope` are optional (the ISO installs them): `lib32-` needs
@@ -61,12 +68,34 @@ For an FPS/frametime overlay, use `gamemoderun mangohud %command%`.
 GameMode then switches the CPU governor to `performance`, lifts the split-lock
 mitigation (some Windows games crawl under it), and starts the `scx_lavd`
 sched_ext scheduler. When the last game exits, all of it is undone. If you
-already run a sched_ext scheduler of your own, it is left alone. If the
+already run a sched_ext scheduler of your own, it is left alone; if you switch
+scheduler while a game runs, yours is kept when the game exits. If the
 scheduler cannot be started, the game starts normally anyway — never with a
 password prompt. If sched_ext ever stalls, the kernel itself falls back to the
 default scheduler.
 
-Change the scheduler, or turn it off, in `/etc/maze-gaming.conf`.
+### How the scheduler switch is secured
+
+The GameMode hook does not talk to `scx_loader` itself. `scx_loader`'s single
+polkit action also covers starting a scheduler with **arbitrary command-line
+arguments as root** (`--btf-custom-path`, `--kconfig`, `--pin-root-path`, …),
+so granting it without a password would hand that to every program running in
+your session. Instead the hook starts `maze-gaming-scx@<you>.service`, a
+sandboxed root unit that:
+
+* takes the scheduler and mode **only** from the root-owned
+  `/etc/maze-gaming.conf` (parsed, never executed; names must be `scx_<name>`
+  and known to `scx_loader`);
+* starts it only when no sched_ext scheduler is running;
+* keeps it while any user still has a game running, and on the last exit stops
+  it only if it is still the one it started;
+* is cleaned up when your user manager stops (logout, crash).
+
+Polkit lets a wheel user start only **their own** instance, only from an active
+local session; stopping it needs no active session.
+
+Change the scheduler, or turn it off, in `/etc/maze-gaming.conf`. Only plain
+`KEY="value"` lines are read.
 
 ## Checking
 

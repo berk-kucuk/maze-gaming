@@ -27,8 +27,9 @@ done
 echo ">> building with makepkg…"
 makepkg -f --nodeps
 
-PKGFILE=$(ls -t ./*.pkg.tar.* 2>/dev/null | head -1 || true)
-[ -n "$PKGFILE" ] || { echo "build.sh: no package produced" >&2; exit 1; }
+# The exact file makepkg just wrote (never a .sig or an older build).
+PKGFILE=$(makepkg --packagelist | grep -v -- '-debug-' | head -1 || true)
+[ -n "$PKGFILE" ] && [ -f "$PKGFILE" ] || { echo "build.sh: no package produced" >&2; exit 1; }
 echo ">> built: $PKGFILE"
 
 if [ "$INSTALL" -eq 1 ]; then

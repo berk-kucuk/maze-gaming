@@ -1,0 +1,52 @@
+# Maze Linux — gaming defaults (maze-gaming).
+# Started by the GameMode hook (/usr/bin/maze-gaming gamemode-start) as
+# maze-gaming-scx@<user>.service while that user has a game running, stopped
+# by the end hook. The scheduler and mode come only from /etc/maze-gaming.conf;
+# users may start/stop only their own instance (50-maze-gaming.rules).
+[Unit]
+Description=Maze Linux: sched_ext gaming scheduler while %i plays
+After=dbus.service
+Requires=dbus.service
+# Never part of a boot or shutdown transaction.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/maze-gaming/maze-gaming-scx start %i
+# ExecStopPost, not ExecStop: it also runs when a start is cancelled half-way
+# (a game that exits right away), so a half-started scheduler is cleaned up.
+ExecStopPost=/usr/lib/maze-gaming/maze-gaming-scx stop %i
+TimeoutStartSec=60
+TimeoutStopSec=60
+
+# Shared by all instances; RuntimeDirectoryPreserve keeps it while another
+# user's instance is still running.
+RuntimeDirectory=maze-gaming
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0022

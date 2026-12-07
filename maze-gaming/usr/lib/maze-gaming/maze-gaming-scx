@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+#
+# /usr/lib/maze-gaming/maze-gaming-scx — root side of the GameMode scheduler
+# switch. Run ONLY by maze-gaming-scx@<user>.service (and by the package
+# scriptlets / the user@.service drop-in), never by users directly.
+#
+#   maze-gaming-scx start  USER   a game of USER started: start the configured
+#                                 scheduler, or join the one we already started
+#   maze-gaming-scx stop   USER   USER's last game ended: stop the scheduler when
+#                                 no other user still has a game running
+#   maze-gaming-scx adopt  USER   upgrade from 1.0.0: take over a scheduler the
+#                                 old hook started for USER
+#   maze-gaming-scx logout UID    user@UID.service is stopping: end USER's claim
+#
+# Why a root unit instead of a polkit grant on scx_loader: scx_loader's single
+# polkit action also covers StartSchedulerWithArgs, i.e. arbitrary command-line
+# arguments (--btf-custom-path, --kconfig, --pin-root-path, ...) for a BPF
+# loader running as root. Here the scheduler name and mode come only from the
+# root-owned /etc/maze-gaming.conf, and users can only start/stop their own
+# instance of this unit (50-maze-gaming.rules).
+#
+# State (in /run, gone at reboot):
+#   /run/maze-gaming/scx/owner          "<scheduler> <mode>" we started
+#   /run/maze-gaming/scx/claims/<user>  users with a game running right now
+# The scheduler is stopped when the last claim goes away — and only if it is
+# still the one we started (the user may have switched scheduler meanwhile).
+set -uo pipefail
+umask 022
+
+# shellcheck source=/dev/null  # /usr/lib/maze-gaming/common.sh, checked on its own
+. /usr/lib/maze-gaming/common.sh
+
+STATE=/run/maze-gaming/scx
+OWNER=$STATE/owner
+CLAIMS=$STATE/claims
+SYSFS_STATE=/sys/kernel/sched_ext/state
+
+log() { echo "maze-gaming-scx: $*"; }
+
+[ "$(id -u)" -eq 0 ] || { log "must run as root (via maze-gaming-scx@.service)"; exit 1; }
+
+# ── scx_loader over D-Bus (as root: polkit always authorizes uid 0) ─────────
+_call() {
+  busctl --system --timeout=30 call org.scx.Loader /org/scx/Loader org.scx.Loader "$@" >/dev/null
+}
+_prop() {   # value of a string/uint property, quotes stripped; empty on error
+  busctl --system --timeout=10 get-property org.scx.Loader /org/scx/Loader org.scx.Loader "$1" 2>/dev/null \
+    | awk '{ v=$2; gsub(/"/, "", v); print v }'
+}
+_supported() {
+  local list
+  list=$(busctl --system --timeout=10 get-property org.scx.Loader /org/scx/Loader org.scx.Loader SupportedSchedulers 2>/dev/null | tr ' ' '\n')
+  grep -qx "\"$1\"" <<< "$list"
+}
+_sysfs_state() { cat "$SYSFS_STATE" 2>/dev/null || echo unsupported; }
+
+# _wait_current SCHED SECONDS — true once scx_loader reports SCHED as running.
+_wait_current() {
+  local want=$1 n=$(( $2 * 2 ))
+  while [ "$n" -gt 0 ]; do
+    [ "$(_prop CurrentScheduler)" = "$want" ] && return 0
+    sleep 0.5
+    n=$(( n - 1 ))
+  done
+  return 1
+}
+
+# Drop claims of users whose user manager is gone (crash, gamemoded killed,
+# end hook refused): they must not keep the scheduler running forever.
+_prune_claims() {
+  local c u uid
+  for c in "$CLAIMS"/*; do
+    [ -e "$c" ] || continue
+    u=${c##*/}
+    uid=$(id -u -- "$u" 2>/dev/null) || { rm -f -- "$c"; continue; }
+    systemctl is-active --quiet "user@$uid.service" || { rm -f -- "$c"; log "dropped stale claim of $u"; }
+  done
+}
+
+_have_claims() {
+  local c
+  for c in "$CLAIMS"/*; do [ -e "$c" ] && return 0; done
+  return 1
+}
+
+_lock() {
+  mkdir -p "$CLAIMS" || exit 1
+  exec 9>"$STATE/lock" || exit 1
+  flock 9
+}
+
+_check_user() {
+  valid_user_name "${1-}" || { log "invalid user name '${1-}'"; exit 1; }
+  id -u -- "$1" >/dev/null 2>&1 || { log "no such user '$1'"; exit 1; }
+}
+
+cmd_start() {
+  local user=$1 sched mode cur o_sched o_mode
+  _check_user "$user"
+  sched=$(conf_scx_sched)
+  [ -n "$sched" ] || return 0            # turned off in maze-gaming.conf
+  [ -r "$SYSFS_STATE" ] || { log "kernel without sched_ext"; return 0; }
+  mode=$(conf_scx_mode_num)
+
+  _lock
+  _prune_claims
+
+  if [ -s "$OWNER" ]; then
+    read -r o_sched o_mode < "$OWNER"
+    if [ "$(_prop CurrentScheduler)" = "$o_sched" ]; then
+      : > "$CLAIMS/$user"
+      log "$user joins $o_sched (mode $o_mode)"
+      return 0
+    fi
+    rm -f "$OWNER"                       # ours is gone or was replaced
+  fi
+
+  # Somebody else's scheduler (the user's own, scx_loader's default_sched):
+  # theirs, not replaced.
+  if [ "$(_sysfs_state)" != disabled ]; then
+    log "a sched_ext scheduler is already running; leaving it alone"
+    return 0
+  fi
+  cur=$(_prop CurrentScheduler)
+  if [ -n "$cur" ] && [ "$cur" != unknown ]; then
+    log "scx_loader is already running $cur; leaving it alone"
+    return 0
+  fi
+  if ! _supported "$sched"; then
+    log "$sched is not a scheduler scx_loader knows (installed scx-scheds?)"
+    return 0
+  fi
+
+  # Record the claim BEFORE starting: if this start is cancelled half-way
+  # (the game exited at once and its stop job killed us), the stop side
+  # still knows the scheduler is ours.
+  echo "$sched $mode" > "$OWNER"
+  : > "$CLAIMS/$user"
+  if _call StartScheduler su "$sched" "$mode" 2>/dev/null || _wait_current "$sched" 15; then
+    log "started $sched (mode $mode) for $user"
+  else
+    rm -f "$OWNER" "$CLAIMS/$user"
+    log "could not start $sched; the game runs with the default scheduler"
+  fi
+  return 0
+}
+
+cmd_stop() {
+  local user=$1 o_sched o_mode cur
+  _check_user "$user"
+  _lock
+  rm -f -- "$CLAIMS/$user"
+  _prune_claims
+  if _have_claims; then
+    log "$user done; scheduler kept for other running games"
+    return 0
+  fi
+  [ -s "$OWNER" ] || return 0
+  read -r o_sched o_mode < "$OWNER"
+
+  cur=$(_prop CurrentScheduler)
+  # A start that was cut short may still be loading the scheduler.
+  if [ "$cur" != "$o_sched" ] && [ "$(_sysfs_state)" = disabled ]; then
+    _wait_current "$o_sched" 10 && cur=$o_sched
+  fi
+  if [ "$cur" = "$o_sched" ] && [ "$(_prop SchedulerMode)" = "$o_mode" ]; then
+    if _call StopScheduler 2>/dev/null; then
+      log "stopped $o_sched"
+    else
+      log "could not stop $o_sched"
+    fi
+  else
+    log "scheduler was changed since the game started (now: ${cur:-none}); leaving it"
+  fi
+  rm -f "$OWNER"
+  return 0
+}
+
+cmd_adopt() {
+  local user=$1 sched mode
+  _check_user "$user"
+  sched=$(conf_scx_sched)
+  [ -n "$sched" ] || return 0
+  mode=$(conf_scx_mode_num)
+  _lock
+  [ -s "$OWNER" ] && return 0
+  [ "$(_sysfs_state)" = enabled ] || return 0
+  [ "$(_prop CurrentScheduler)" = "$sched" ] || return 0
+  echo "$sched $(_prop SchedulerMode)" > "$OWNER"
+  log "took over $sched started by maze-gaming 1.0.0 for $user (mode $mode configured)"
+}
+
+cmd_logout() {
+  local uid=${1-} user unit
+  [[ $uid =~ ^[0-9]+$ ]] || exit 0
+  user=$(id -nu -- "$uid" 2>/dev/null) || exit 0
+  valid_user_name "$user" || exit 0
+  unit="maze-gaming-scx@$user.service"
+  systemctl is-active --quiet "$unit" || exit 0
+  systemctl stop --no-block "$unit"
+}
+
+case "${1-}" in
+  start)  cmd_start  "${2-}" ;;
+  stop)   cmd_stop   "${2-}" ;;
+  adopt)  cmd_adopt  "${2-}" ;;
+  logout) cmd_logout "${2-}" ;;
+  *) echo "usage: maze-gaming-scx {start|stop|adopt} USER | logout UID" >&2; exit 2 ;;
+esac

@@ -4,49 +4,61 @@
 #
 #   maze-gaming status           show what is active (caches, ntsync, scheduler, Steam)
 #   maze-gaming steam-tune       set Steam's shader pre-compile threads (runs at login)
+#   maze-gaming steam-untune     remove the value steam-tune set (package removal)
 #   maze-gaming gamemode-start   GameMode [custom] start hook: start the sched_ext scheduler
 #   maze-gaming gamemode-end     GameMode [custom] end hook:   stop it again
 #
 # Settings: /etc/maze-gaming.conf
 set -uo pipefail
 
-CONF=/etc/maze-gaming.conf
-MAZE_GAMING_SCX_SCHED="scx_lavd"
-MAZE_GAMING_SCX_MODE="gaming"
-MAZE_GAMING_SHADER_THREADS="auto"
-# shellcheck source=/dev/null
-[ -r "$CONF" ] && . "$CONF"
+# shellcheck source=/dev/null  # /usr/lib/maze-gaming/common.sh, checked on its own
+. /usr/lib/maze-gaming/common.sh
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/maze-gaming"
-RUN_DIR="${XDG_RUNTIME_DIR:-/tmp}"
-SCX_MARK="$RUN_DIR/maze-gaming-scx-started"
 KEY=unShaderBackgroundProcessingThreads
+SCX_UNIT_TEMPLATE="$MAZE_GAMING_SCX_UNIT_DIR/maze-gaming-scx@.service"
 
 log() { echo "maze-gaming: $*"; }
 
 # ── Steam shader threads ────────────────────────────────────────────────────
 # Steam reads steam_dev.cfg ("key value" per line) from its data directory at
 # startup. We only ever manage the one key, and only while it still holds the
-# value WE wrote last time (recorded in $STATE_DIR) — a value the user set by
-# hand is never overwritten.
+# value WE wrote last time (recorded in $STATE_DIR):
+#   * a value the user set by hand is never overwritten;
+#   * a line the user DELETED is an opt-out and is not added back (delete
+#     $STATE_DIR to opt in again).
+#
+# _steam_dirs [any] — Steam data directories of this user. Without "any":
+# native Steam only when it is installed (no empty Steam directory in the
+# home of everyone who never plays). With "any": every one that exists.
 _steam_dirs() {
-  # Native Steam only when it is installed — no empty Steam directory in the
-  # home of everyone who never plays.
-  command -v steam >/dev/null 2>&1 && echo "${XDG_DATA_HOME:-$HOME/.local/share}/Steam"
+  local native="${XDG_DATA_HOME:-$HOME/.local/share}/Steam"
+  local flat="$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
+  if [ "${1-}" = any ]; then
+    [ -d "$native" ] && echo "$native"
+  else
+    command -v steam >/dev/null 2>&1 && echo "$native"
+  fi
   # Flatpak Steam, only when it is installed for this user.
-  [ -d "$HOME/.var/app/com.valvesoftware.Steam" ] \
-    && echo "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
+  [ -d "$HOME/.var/app/com.valvesoftware.Steam" ] && echo "$flat"
+  return 0
 }
+
+_recfile() { echo "$STATE_DIR/$(printf '%s' "$1" | md5sum | cut -c1-12).threads"; }
+_cur_value() { awk -v k="$KEY" '$1==k {print $2; exit}' "$1" 2>/dev/null || true; }
 
 _tune_one() {
   local dir=$1 want=$2 cfg cur rec recfile
   cfg="$dir/steam_dev.cfg"
-  recfile="$STATE_DIR/$(printf '%s' "$dir" | md5sum | cut -c1-12).threads"
+  recfile=$(_recfile "$dir")
   rec=$(cat "$recfile" 2>/dev/null || true)
-  cur=$(awk -v k="$KEY" '$1==k {print $2; exit}' "$cfg" 2>/dev/null || true)
+  cur=$(_cur_value "$cfg")
 
   if [ -n "$cur" ] && [ "$cur" != "$rec" ]; then
     return 0                          # user's own value — leave it
+  fi
+  if [ -z "$cur" ] && [ -n "$rec" ] && [ -e "$cfg" ]; then
+    return 0                          # user removed our line — opt-out
   fi
   [ "$cur" = "$want" ] && return 0    # already right
 
@@ -55,102 +67,131 @@ _tune_one() {
   # even the very first game gets the fast setting.
   mkdir -p "$dir" "$STATE_DIR" || return 0
   if [ -n "$cur" ]; then
-    sed -i "s/^\($KEY\)[[:space:]].*/\1 $want/" "$cfg"
+    # --follow-symlinks: edit the real file, do not replace a symlinked cfg.
+    sed -i --follow-symlinks "s/^\($KEY\)[[:space:]].*/\1 $want/" "$cfg" || return 0
   else
     # steam_dev.cfg may lack a trailing newline; never glue onto the last line.
-    [ -s "$cfg" ] && [ -n "$(tail -c1 "$cfg")" ] && echo >> "$cfg"
-    echo "$KEY $want" >> "$cfg"
+    local nl=""
+    [ -s "$cfg" ] && [ -n "$(tail -c1 "$cfg")" ] && nl=$'\n'
+    printf '%s%s %s\n' "$nl" "$KEY" "$want" >> "$cfg" || return 0
   fi
   echo "$want" > "$recfile"
   log "$cfg: $KEY $want"
 }
 
 cmd_steam_tune() {
-  local want=$MAZE_GAMING_SHADER_THREADS
+  local want cpus mem_gib d
+  want=$(conf_get MAZE_GAMING_SHADER_THREADS auto)
   [ -n "$want" ] || return 0
   if [ "$want" = auto ]; then
     # Every Fossilize worker holds a compiler instance and its pipelines in
     # RAM (several hundred MB with large games). All threads on a 16-thread /
     # 8 GB laptop would push it into swap and systemd-oomd, so cap at one
     # thread per 2 GiB of RAM: 8 GB -> 4, 16 GB -> 8, 32 GB -> 16.
-    local cpus mem_gib
     cpus=$(nproc)
     mem_gib=$(awk '/^MemTotal:/ {print int($2 / 1048576 + 0.5)}' /proc/meminfo)
     want=$(( mem_gib / 2 ))
     [ "$want" -gt "$cpus" ] && want=$cpus
     [ "$want" -lt 2 ] && want=2
   fi
-  case $want in ''|*[!0-9]*|0) log "MAZE_GAMING_SHADER_THREADS must be 'auto' or a number"; return 1 ;; esac
-  local d
+  case $want in
+    ''|*[!0-9]*|0) log "MAZE_GAMING_SHADER_THREADS must be 'auto' or a number"; return 1 ;;
+  esac
+  want=$((10#$want))
   while read -r d; do _tune_one "$d" "$want"; done < <(_steam_dirs)
 }
 
-# ── sched_ext scheduler for the duration of a GameMode session ──────────────
-# Only started when no sched_ext scheduler is running already: if the user (or
-# scx_loader's default_sched) chose one, it is theirs and we do not replace it.
-# The marker in $XDG_RUNTIME_DIR makes the end hook stop only what we started,
-# and disappears on logout/reboot so a crash cannot leave a stale claim.
-#
-# Talks to scx_loader with busctl and interactive authorization OFF: if polkit
-# does not allow the switch outright, it is refused quietly — a password
-# dialog popping up over a game that is just starting is worse than not
-# switching. Only wheel users are allowed by 50-maze-gaming.rules, so others
-# are not even tried.
-_scx() {
-  busctl --system --allow-interactive-authorization=no --timeout=5 \
-    call org.scx.Loader /org/scx/Loader org.scx.Loader "$@" >/dev/null 2>&1
+# Undo steam-tune: remove our line wherever it still holds the value we wrote.
+cmd_steam_untune() {
+  local d cfg cur rec recfile
+  while read -r d; do
+    cfg="$d/steam_dev.cfg"
+    recfile=$(_recfile "$d")
+    rec=$(cat "$recfile" 2>/dev/null || true)
+    cur=$(_cur_value "$cfg")
+    if [ -n "$rec" ] && [ "$cur" = "$rec" ]; then
+      sed -i --follow-symlinks "/^${KEY}[[:space:]]/d" "$cfg" && log "$cfg: removed $KEY"
+    fi
+    rm -f "$recfile"
+  done < <(_steam_dirs any)
+  rm -f "$STATE_DIR"/*.threads 2>/dev/null
+  rmdir "$STATE_DIR" 2>/dev/null
+  return 0
 }
 
-_scx_mode_num() {
-  case $MAZE_GAMING_SCX_MODE in
-    auto) echo 0 ;; gaming) echo 1 ;; powersave) echo 2 ;;
-    lowlatency) echo 3 ;; server) echo 4 ;; *) echo 1 ;;
-  esac
+# ── sched_ext scheduler for the duration of a GameMode session ──────────────
+# The switch itself is done by the root unit maze-gaming-scx@<user>.service
+# (see /usr/lib/maze-gaming/maze-gaming-scx): it starts the scheduler from
+# /etc/maze-gaming.conf only when none is running, and on stop removes it only
+# if it is still the one it started and no other user's game is running.
+#
+# --no-block: the hook returns at once, the game never waits for BPF loading.
+# --no-ask-password: if polkit does not allow it outright (not wheel, not an
+# active local session) it is refused quietly — a password dialog over a game
+# that is just starting is worse than not switching.
+_scx_unit() {
+  local u
+  u=$(id -un 2>/dev/null) || return 1
+  valid_user_name "$u" || return 1
+  echo "maze-gaming-scx@$u.service"
 }
 
 _scx_usable() {
-  [ -n "$MAZE_GAMING_SCX_SCHED" ] || return 1
+  [ -n "$(conf_scx_sched)" ] || return 1
   [ -r /sys/kernel/sched_ext/state ] || return 1          # kernel without sched_ext
-  [ -e /usr/share/dbus-1/system-services/org.scx.Loader.service ] || return 1
-  id -nG 2>/dev/null | tr ' ' '\n' | grep -qx wheel || return 1
+  [ -e "$MAZE_GAMING_SCX_DBUS_SERVICE" ] || return 1
+  [ -e "$SCX_UNIT_TEMPLATE" ] || return 1
+  # Here-string, not a pipe: with pipefail, `... | grep -q` can fail at
+  # random when grep exits before the writer is done (SIGPIPE).
+  grep -qx wheel <<< "$(id -nG 2>/dev/null | tr ' ' '\n')" || return 1
 }
 
 cmd_gamemode_start() {
+  local unit
   _scx_usable || return 0
-  [ "$(cat /sys/kernel/sched_ext/state)" = disabled ] || return 0
-  if _scx StartScheduler su "$MAZE_GAMING_SCX_SCHED" "$(_scx_mode_num)"; then
-    : > "$SCX_MARK"
-    log "started $MAZE_GAMING_SCX_SCHED ($MAZE_GAMING_SCX_MODE)"
+  unit=$(_scx_unit) || return 0
+  if systemctl start --no-block --no-ask-password "$unit" 2>/dev/null; then
+    log "requested $(conf_scx_sched) for this game ($unit)"
   else
-    log "could not start $MAZE_GAMING_SCX_SCHED (continuing with the default scheduler)"
+    log "scheduler switch not allowed here (continuing with the default scheduler)"
   fi
   return 0   # never fail the hook: the game must start regardless
 }
 
 cmd_gamemode_end() {
-  [ -e "$SCX_MARK" ] || return 0
-  rm -f "$SCX_MARK"
-  _scx StopScheduler && log "stopped $MAZE_GAMING_SCX_SCHED"
+  local unit
+  # maze-gaming 1.0.0 kept its marker here; the root unit took it over on upgrade.
+  [ -n "${XDG_RUNTIME_DIR-}" ] && rm -f "$XDG_RUNTIME_DIR/maze-gaming-scx-started"
+  unit=$(_scx_unit) || return 0
+  # Stop even if inactive: also cancels a start job that is still queued.
+  systemctl stop --no-block --no-ask-password "$unit" >/dev/null 2>&1 || true
   return 0
 }
 
 # ── status ──────────────────────────────────────────────────────────────────
 cmd_status() {
-  local d cfg v
+  local d cfg v sched unit
   echo "Shader caches:"
   echo "  __GL_SHADER_DISK_CACHE_SIZE = ${__GL_SHADER_DISK_CACHE_SIZE:-<unset — log out and back in>}"
   echo "  MESA_SHADER_CACHE_MAX_SIZE  = ${MESA_SHADER_CACHE_MAX_SIZE:-<unset — log out and back in>}"
   echo "Steam shader threads:"
   while read -r d; do
     cfg="$d/steam_dev.cfg"
-    v=$(awk -v k="$KEY" '$1==k {print $2; exit}' "$cfg" 2>/dev/null || true)
+    v=$(_cur_value "$cfg")
+    if [ -z "$v" ] && [ -s "$(_recfile "$d")" ] && [ -e "$cfg" ]; then
+      v="<removed by you — Steam default; delete $STATE_DIR to re-enable>"
+    fi
     echo "  $cfg: ${v:-<not set — Steam default>}"
   done < <(_steam_dirs)
   echo "ntsync:  $([ -e /dev/ntsync ] && echo available || echo 'not available (kernel < 6.14?)')"
+  sched=$(conf_scx_sched 2>/dev/null)
   if [ -r /sys/kernel/sched_ext/state ]; then
     v=$(cat /sys/kernel/sched_ext/state)
     [ "$v" = enabled ] && v="$v ($(cat /sys/kernel/sched_ext/root/ops 2>/dev/null || echo '?'))"
-    echo "sched_ext: $v — in games: ${MAZE_GAMING_SCX_SCHED:-<disabled in $CONF>}"
+    echo "sched_ext: $v — in games: ${sched:-<disabled in $MAZE_GAMING_CONF>}"
+    if unit=$(_scx_unit) && systemctl is-active --quiet "$unit" 2>/dev/null; then
+      echo "  $unit: active (a game is running)"
+    fi
   else
     echo "sched_ext: not supported by this kernel"
   fi
@@ -163,8 +204,9 @@ cmd_status() {
 case "${1:-status}" in
   status)          cmd_status ;;
   steam-tune)      cmd_steam_tune ;;
+  steam-untune)    cmd_steam_untune ;;
   gamemode-start)  cmd_gamemode_start ;;
   gamemode-end)    cmd_gamemode_end ;;
-  -h|--help|help)  sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help)  sed -n '3,10p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "maze-gaming: unknown command '$1' (try --help)" >&2; exit 2 ;;
 esac

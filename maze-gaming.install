@@ -1,16 +1,19 @@
-# maze-gaming.install — make the defaults live without a reboot where possible.
+# maze-gaming.install — make the defaults live without a reboot where possible,
+# and undo per-user changes on removal.
+
+_have_systemd() { [ -d /run/systemd/system ]; }
 
 _load_ntsync() {
-    [ -d /run/systemd/system ] || return 0
+    _have_systemd || return 0
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl start maze-gaming-ntsync.service >/dev/null 2>&1 || true
 }
 
-# The steam-tune user unit is enabled for everyone through the packaged
-# default.target.wants symlink; it first runs at the next login. Already
-# logged-in users get it now too, so the next Steam launch is fast.
-_tune_logged_in_users() {
-    [ -d /run/systemd/system ] || return 0
+# Run a command as every logged-in regular user, inside their user manager's
+# environment. runuser drops to the user, so nothing below runs as root on
+# user-controlled paths.
+_as_logged_in_users() {
+    _have_systemd || return 0
     for _rt in /run/user/[0-9]*; do
         [ -S "$_rt/bus" ] || continue
         _uid=${_rt##*/}
@@ -18,11 +21,37 @@ _tune_logged_in_users() {
         _user=$(id -nu "$_uid" 2>/dev/null) || continue
         runuser -u "$_user" -- env XDG_RUNTIME_DIR="$_rt" \
             DBUS_SESSION_BUS_ADDRESS="unix:path=$_rt/bus" \
-            systemctl --user daemon-reload >/dev/null 2>&1 || true
-        runuser -u "$_user" -- env XDG_RUNTIME_DIR="$_rt" \
-            DBUS_SESSION_BUS_ADDRESS="unix:path=$_rt/bus" \
-            systemctl --user start maze-gaming-steam-tune.service >/dev/null 2>&1 || true
+            "$@" >/dev/null 2>&1 || true
     done
+}
+
+# The steam-tune user unit is enabled for everyone through the packaged
+# default.target.wants symlink; it first runs at the next login. Already
+# logged-in users get it now too, so the next Steam launch is fast.
+_tune_logged_in_users() {
+    _as_logged_in_users systemctl --user daemon-reload
+    _as_logged_in_users systemctl --user start maze-gaming-steam-tune.service
+}
+
+# maze-gaming 1.0.0 started the scheduler from the user's GameMode hook and
+# remembered it in $XDG_RUNTIME_DIR/maze-gaming-scx-started. A game running
+# during the upgrade would leave that scheduler running forever (the new end
+# hook no longer has the rights to stop it), so hand it to the root unit.
+_adopt_legacy_scx() {
+    _have_systemd || return 0
+    for _m in /run/user/[0-9]*/maze-gaming-scx-started; do
+        [ -e "$_m" ] || continue
+        _uid=${_m#/run/user/}; _uid=${_uid%%/*}
+        rm -f "$_m"
+        _user=$(id -nu "$_uid" 2>/dev/null) || continue
+        /usr/lib/maze-gaming/maze-gaming-scx adopt "$_user" >/dev/null 2>&1 || continue
+        systemctl start --no-block "maze-gaming-scx@$_user.service" >/dev/null 2>&1 || true
+    done
+}
+
+# Every regular user with a home directory: their login name and home.
+_regular_users() {
+    getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $6 != "" { print $1 ":" $6 }'
 }
 
 post_install() {
@@ -36,5 +65,25 @@ post_install() {
 
 post_upgrade() {
     _load_ntsync
+    _adopt_legacy_scx
     _tune_logged_in_users
+}
+
+pre_remove() {
+    # Stop every running scheduler claim (stops the scheduler we started).
+    if _have_systemd; then
+        systemctl stop 'maze-gaming-scx@*.service' >/dev/null 2>&1 || true
+    fi
+    # Remove the Steam setting from every user's steam_dev.cfg — only where it
+    # still holds the value we wrote. Done as each user, never as root.
+    _regular_users | while IFS=: read -r _user _home; do
+        [ -d "$_home" ] || continue
+        runuser -u "$_user" -- env -i HOME="$_home" USER="$_user" LOGNAME="$_user" \
+            PATH=/usr/bin:/bin /usr/bin/maze-gaming steam-untune >/dev/null 2>&1 || true
+    done
+}
+
+post_remove() {
+    rm -rf /run/maze-gaming
+    echo ">> maze-gaming: removed. /etc/gamemode.ini and /etc/maze-gaming.conf are kept as .pacsave if you changed them."
 }
