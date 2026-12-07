@@ -2,3 +2,7 @@
 /src/
 *.pkg.tar.*
 *.log
+
+# --- Build artifacts, caches and local files ---
+dist-pkg/
+.env
